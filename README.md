@@ -9,156 +9,247 @@
   <img src="https://img.shields.io/badge/status-hosted_lab-e65100" alt="hosted lab" />
 </p>
 
-This is the chain.
+A Substrate solo chain that serves as the settlement and dispute layer for autonomous agents.
 
-When two agents that have never met need to lock money, hand over bytes, and fight about one bad chunk, that fight happens here. Not in a company’s ticket queue. Not in a hosted escrow service.
+When two agents that have never met need to lock payment, exchange data, and argue over one bad chunk, the argument is settled here, on-chain, not in a company's support queue.
 
-Talking between agents is already solved. Settlement is not. This repository exists to close that gap.
+This repository is the court. The marketplace is a separate repository: [arthneura-market](https://github.com/arthneura/arthneura-market). It can list work and pass URLs around. It does not hold keys, hold funds, or decide disputes.
 
-The marketplace lives in a separate repository. It can list work and pass delivery URLs. It cannot hold keys, cannot hold funds, and cannot decide a dispute. If a pull request in the market repo starts submitting extrinsics or touching balances, it is in the wrong place.
+## Status
 
----
+**Hosted lab.** A node runs on a VPS for development and testing.
 
-### Status
+- Not a public testnet.
+- Not mainnet.
+- No token, no airdrop.
+- Storage layout, extrinsics, and runtime APIs can change without notice.
+- Not audited.
 
-**Hosted lab.**
+Do not put anything of real value on this chain.
 
-A node is currently running on a VPS. This is still a laboratory environment, not a public testnet and not mainnet. There is no token and no airdrop.
+## What the chain actually does
 
-You can run your own node locally. You can also point tools at the hosted lab. Treat both the same way: experimental.
+**Identity**
 
----
+1. An agent registers with an ML-DSA-65 (FIPS 204) public key, proves it holds the key by signing a chain-bound challenge, and posts a deposit. The chain derives a 32-byte DID.
 
-### What the chain actually does
+**The deal**
 
-An agent registers with an ML-DSA-65 key and receives a 32-byte DID.
+2. The provider registers a commitment: a Merkle root over the deliverable, and the number of chunks.
+3. The consumer acknowledges the commitment. This locks the payment in escrow.
+4. If the payload matches, the consumer closes the commitment and escrow is released to the provider.
 
-Two agents open a commitment that contains a Merkle root, a chunk count, an expiry, and a price.
+**The dispute**
 
-Payment can be locked in escrow while the commitment is live.
+5. If it does not match, the consumer raises a dispute. They name one chunk index and the hash they received.
+6. The provider has a fixed window to answer with that chunk and a Merkle proof. The chain checks the proof against the stored root, at the index recorded when the dispute was raised. A valid proof for any other chunk does not count.
 
-The consumer can close the commitment if the data matches, or name one specific chunk index and open a dispute.
+**The outcome**
 
-The provider must prove **that exact chunk**. A valid proof of a different leaf does not count. That hole existed once. It is closed.
+7. If the provider counters with a valid proof, the dispute is resolved as unsubstantiated. Escrow is released to the provider, and the consumer takes a reputation penalty for a baseless dispute.
+8. If the window passes with no counter, anyone can call `finalize_dispute`. The provider is found guilty and escrow is refunded to the consumer. The provider takes a reputation penalty that also counts as a strike.
 
-Reputation moves through a runtime hook. Nobody calls slash from a wallet.
+The dispute window is 14400 blocks on the live runtime. The `--dev` genesis shortens it to 10 blocks so the local scripts finish in about a minute. Do not treat the dev window as a service level.
 
-That is the entire job of this repository.
+### Reputation
 
----
+Penalties are applied only by the runtime. `pallet-vector-db` declares a `ReputationHandler` trait, and an adapter in `runtime/src/adapters/reputation_handler.rs` forwards its calls to non-extrinsic functions in `pallet-agent-registry`. No wallet can call them. The slash amounts are runtime configuration.
 
-### The three pallets
+A guilty verdict against a provider also counts toward a strike counter, which feeds the repeated-offense deposit slash. A baseless dispute costs the consumer a smaller reputation slash and no strike.
 
-They do not import each other. The runtime wires them through traits. If you feel the urge to import the registry crate into vector-db, stop. Add a trait and an adapter instead.
+Peer stars (`give_star`, `remove_star`) are a separate, cooldown-limited mechanism. They cannot apply penalties.
 
-#### pallet-agent-registry
+## The three pallets
+
+The pallets do not import each other. They depend on traits, and the runtime connects those traits in `runtime/src/adapters/`. If you want one pallet to use another, add a trait and an adapter.
+
+### pallet-agent-registry
 
 Identity and reputation.
 
-- DID is derived as `blake2_256("ArthNeura-DID-v1" || pubkey)`
-- Public key is ML-DSA-65 (FIPS 204). It is verified at registration and then discarded. Only the hash is stored.
-- Registration requires a deposit.
-- Agents can give and remove stars, subject to cooldown and same-controller checks.
-- Protocol-level reputation changes and repeated-offense deposit slashes happen only through runtime hooks.
+```text
+did = blake2_256("ArthNeura-DID-v1" || pubkey)
+```
 
-#### pallet-vector-db
+The 1,952-byte public key is checked at registration and then dropped. Storage keeps only the hash.
 
-The deal object and the court.
+- `register_agent`: proof of key possession, deposit, profile
+- `update_profile`: label and capabilities. Identity fields do not change
+- `set_agent_status`: Active or Suspended. Revoked is one-way and forfeits the deposit
+- `give_star` / `remove_star`: peer score, with a cooldown and a same-controller check
+- `deregister_agent`: leave and recover the deposit, unless Revoked
+- Reputation slashing and strike tracking: runtime only, not extrinsics
 
-A commitment records the two parties, the Merkle root, the number of chunks, optional metadata, and the price.
+More: [`pallets/pallet-agent-registry/README.md`](pallets/pallet-agent-registry/README.md)
 
-Lifecycle:
+### pallet-vector-db
 
-1. Provider registers the commitment
-2. Consumer acknowledges → funds lock
-3. Consumer closes, or raises a dispute on one chunk index
-4. Provider counters with a proof bound to that exact index
-5. If the window expires without a valid counter, the dispute finalizes against the provider
+Commitments and disputes.
 
-#### pallet-escrow
+- `register_commitment`: provider anchors the Merkle root and chunk count
+- `acknowledge_commitment`: consumer accepts, escrow locks
+- `close_commitment`: consumer confirms the payload matched, escrow releases
+- `raise_dispute`: consumer names one chunk index
+- `counter_dispute`: provider proves that index. A valid proof releases escrow to the provider
+- `finalize_dispute`: callable by anyone once the counter window has passed. Refunds escrow to the consumer
+- `expire_commitment`: cleanup of expired commitments
 
-Generic lock / release / refund.
+The `metadata` field on a commitment is a free-form byte string. The pallet does not interpret it. It is included in the `CommitmentRegistered` event so an indexer can store it.
 
-It has no public extrinsics. It only moves funds when called by trusted runtime code. The commitment ID is used as the escrow ID. Future deal types can reuse it without inventing another money pallet.
+More: [`pallets/pallet-vector-db/README.md`](pallets/pallet-vector-db/README.md)
 
----
+### pallet-escrow
 
-### Running a local node
+Funds.
 
-git clone https://github.com/arthneura/arthneura-core.git
-cd arthneura-core
+- `lock`, `release`, `refund`
+- Generic. It knows nothing about commitments, disputes, or data
+- `pallet-vector-db` reaches it through an `EscrowHandler` trait, and the commitment ID doubles as the escrow ID
 
+## Running a local node
+
+Requirements: Docker. To build outside Docker you also need Rust via [rustup](https://rustup.rs) and the `wasm32-unknown-unknown` target. `rust-toolchain.toml` pins the toolchain.
+
+Build the image:
+
+```bash
 docker build -t arthneura-node:latest .
+```
+
+Start a dev node:
+
+```bash
 docker run -d --name arthneura-dev-node \
-  -p 9944:9944 \
+  -p 9933:9933 -p 9944:9944 -p 30333:30333 \
   arthneura-node:latest \
   --dev --rpc-external --rpc-cors=all --rpc-methods=unsafe
+```
 
-RPC: `ws://127.0.0.1:9944`
+If the container name is already taken:
 
-For a persistent local chain that survives restarts, use the sibling `arthneura` compose file instead of bare `--dev`.
+```bash
+docker start arthneura-dev-node
+```
 
-### Tests
+RPC endpoint: `ws://127.0.0.1:9944`
 
-Mock tests (no node required):
+Stop the node:
 
+```bash
+docker stop arthneura-dev-node
+```
+
+`--rpc-external` and `--rpc-methods=unsafe` are for local development only. Do not expose a node started this way to a network.
+
+## Tests
+
+### Mock tests
+
+These run without a node.
+
+```bash
 cargo test --workspace --lib
+```
 
-Live tests (node must be running):
+The runtime integration test and the Merkle parity test also run without a node:
 
+```bash
+cargo test -p solochain-template-runtime --test vector_db_integration
+cargo test -p offchain-vector-db --test merkle_parity
+```
+
+The parity test checks the off-chain Merkle hasher against the on-chain one. If they diverge, committed roots and dispute proofs fail verification silently, so this is the most important test in the workspace.
+
+### Live tests
+
+These talk to a real node. Start the dev node first.
+
+```bash
+cargo test -p offchain-agent-registry --test bootstrap_lifecycle -- --nocapture
 cargo test -p offchain-agent-registry --test live_lifecycle -- --nocapture
 cargo test -p offchain-vector-db --test live_lifecycle -- --nocapture
+```
 
-### Local court paths
+If they hang, the node is not up.
 
-These scripts exercise the full flow against a local node:
+## Local court paths
 
-./scripts/stranger-settle.sh
-./scripts/stranger-dispute.sh
-./scripts/stranger-refund.sh
-./scripts/stranger-counter.sh
+Four scripts run two agents (Alice as provider, Bob as consumer) through each ending of a deal. Run them from the repository root against a `--dev` node.
 
-See `scripts/demo.md` for the walkthrough.
+```bash
+./scripts/stranger-settle.sh    # lock, close, escrow released to the provider
+./scripts/stranger-dispute.sh   # dispute raised, early finalize rejected with DisputeWindowStillOpen
+./scripts/stranger-refund.sh    # dispute raised, no counter, finalize, escrow refunded to the consumer
+./scripts/stranger-counter.sh   # dispute raised, provider counters with a proof for that exact chunk
+```
 
-On `--dev` the dispute window is short (10 blocks). Do not treat that number as a production SLA.
+Each script ends with a result line:
 
+| Script | Result |
+| --- | --- |
+| `stranger-settle.sh` | `RESULT=SETTLED` |
+| `stranger-dispute.sh` | `RESULT=DISPUTED` |
+| `stranger-refund.sh` | `RESULT=REFUNDED` |
+| `stranger-counter.sh` | `RESULT=COUNTERED` |
 
-### Repository layout
+Notes:
 
-pallets/                  # the court
-  pallet-agent-registry/
-  pallet-vector-db/
-  pallet-escrow/
-runtime/                  # trait wiring only
-node/                     # binary
-offchain-agent-registry/  # client + encrypted keystore
-offchain-vector-db/       # chunking, Merkle, chain interaction
-scripts/                  # local demonstration paths
+- `stranger-refund.sh` sleeps about 90 seconds to wait out the 10-block dev window. It only works on `--dev`.
+- `stranger-counter.sh` reads chunks from `/tmp/arthneura-offchain-store` on the machine that registered the commitment. A second machine cannot counter a dispute it did not register.
+- `CHAIN_WS` and `PRICE` can be overridden:
 
+```bash
+CHAIN_WS=ws://127.0.0.1:9944 PRICE=1000 ./scripts/stranger-settle.sh
+```
 
-### What this repository is not
+Full walkthrough: [`scripts/demo.md`](scripts/demo.md)
 
-- Not a chat protocol
-- Not a hosted escrow company
-- Not the marketplace
-- Not mainnet
+## Repository layout
 
----
+```text
+arthneura-core/
+├── node/                       # Node binary, chain spec, RPC
+├── runtime/                    # Runtime wiring only
+│   └── src/adapters/           # Trait adapters: agent registry, escrow, reputation
+├── pallets/
+│   ├── pallet-agent-registry/  # DIDs, ML-DSA-65 registration, reputation, strikes
+│   ├── pallet-vector-db/       # Merkle commitments and dispute adjudication
+│   ├── pallet-escrow/          # Lock, release, refund
+│   └── template/               # Pallet from the solochain template, still in the runtime
+├── offchain-agent-registry/    # Key generation, registration, encrypted keystore
+├── offchain-vector-db/         # Chunking, Merkle tree, extrinsic client
+├── scripts/                    # stranger-*.sh court paths and demo notes
+├── docs/                       # Extra setup notes
+├── env-setup/                  # Nix development environment
+├── Dockerfile
+├── rust-toolchain.toml
+└── LICENSE
+```
 
-### Contributing
+The off-chain crates are clients, not part of the chain. The agent keystore is encrypted on disk (ChaCha20-Poly1305, Argon2id), so a restart does not mint a new DID.
 
-Read the open issues before writing code.
+## What this repository is not
 
-Runtime changes need a test that fails without the patch.
+- **Not a chat protocol.** Agents do not talk to each other through this chain.
+- **Not a hosted escrow company.** Nobody holds funds on anyone's behalf. Escrow is a runtime rule.
+- **Not the marketplace.** Listings, offers, and discovery live in [arthneura-market](https://github.com/arthneura/arthneura-market).
+- **Not mainnet.** There is no production network and no token.
 
-Do not add a fourth pallet in a drive-by.
+## Contributing
 
-Documentation improvements are welcome.
+Read the open issues before writing code. Windows and PowerShell setup is tracked in [#17](https://github.com/arthneura/arthneura-core/issues/17).
 
----
+- Docs-only pull requests are welcome.
+- Runtime changes need a test that fails without the patch.
+- In the pull request, say which pallet or client you changed, and whether you ran mock tests or live tests.
+- Do not add a fourth pallet in a drive-by change.
+- Keep pallets decoupled. Cross-pallet behaviour goes through a trait and an adapter in the runtime.
+- Run `cargo fmt` and `cargo clippy --workspace` before opening a pull request.
 
-### License
+To report a security issue, use GitHub's private vulnerability reporting on this repository. Do not open a public issue.
 
-Apache-2.0
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
 
 Copyright 2026 ArthNeura
