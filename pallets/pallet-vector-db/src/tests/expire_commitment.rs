@@ -1,7 +1,7 @@
 //! Standard test suite verifying invariants of the `expire_commitment` extrinsic.
 
 use super::*;
-use crate::mock::RuntimeEvent;
+use crate::mock::{escrow_calls, EscrowCall, RuntimeEvent};
 
 // --- Shared Fixture Helpers ---
 
@@ -565,5 +565,135 @@ fn expire_commitment_already_finalized_check_precedes_not_yet_expired_check() {
             VectorDb::expire_commitment(RuntimeOrigin::signed(1), cid),
             Error::<Runtime>::AlreadyFinalized
         );
+    });
+}
+
+// --- 24. Escrow: Active Expiry Releases Funds To The Provider ---
+
+#[test]
+fn expire_commitment_active_releases_escrow_to_provider() {
+    new_test_ext().execute_with(|| {
+        let cid = setup_active_commitment(10u64);
+
+        System::set_block_number(11);
+        assert_ok!(VectorDb::expire_commitment(RuntimeOrigin::signed(7777), cid));
+
+        assert_eq!(
+            escrow_calls(),
+            vec![
+                EscrowCall::Lock { escrow_id: cid, payer: 2, payee: 1, amount: 100 },
+                EscrowCall::Release { escrow_id: cid },
+            ],
+            "expiring an Active commitment must release its escrow to the provider, \
+             otherwise the funds stay Locked forever"
+        );
+    });
+}
+
+// --- 25. Escrow: Pending Expiry Has Nothing To Settle ---
+
+#[test]
+fn expire_commitment_pending_never_touches_escrow() {
+    new_test_ext().execute_with(|| {
+        let cid = setup_pending_commitment(10u64);
+
+        System::set_block_number(11);
+        assert_ok!(VectorDb::expire_commitment(RuntimeOrigin::signed(1), cid));
+
+        assert!(escrow_calls().is_empty(), "a Pending commitment has no escrow to settle");
+    });
+}
+
+// --- 26. Escrow: Early Expire Attempt Settles Nothing ---
+
+#[test]
+fn expire_commitment_active_before_expiry_does_not_settle_escrow() {
+    new_test_ext().execute_with(|| {
+        let cid = setup_active_commitment(10u64);
+
+        System::set_block_number(5);
+        assert_noop!(
+            VectorDb::expire_commitment(RuntimeOrigin::signed(1), cid),
+            Error::<Runtime>::NotYetExpired
+        );
+
+        assert_eq!(escrow_calls().len(), 1, "only the Lock call may exist before expiry");
+    });
+}
+
+// --- 27. Escrow: A Closed Commitment Is Never Released Twice ---
+
+#[test]
+fn expire_commitment_settled_commitment_is_not_released_twice() {
+    new_test_ext().execute_with(|| {
+        let (p, c) = setup_valid_pair();
+        let root = test_vector_hash(1);
+        let block = System::block_number();
+
+        assert_ok!(VectorDb::register_commitment(
+            RuntimeOrigin::signed(1),
+            p,
+            c,
+            root,
+            10u64,
+            metadata(),
+            10u64,
+            100u64,
+        ));
+        let cid = derive_commitment_id(p, c, root, block);
+        assert_ok!(VectorDb::acknowledge_commitment(RuntimeOrigin::signed(2), cid, c));
+        assert_ok!(VectorDb::close_commitment(RuntimeOrigin::signed(2), cid, c, root, 10u64));
+
+        System::set_block_number(999);
+        assert_noop!(
+            VectorDb::expire_commitment(RuntimeOrigin::signed(1), cid),
+            Error::<Runtime>::AlreadyFinalized
+        );
+
+        let releases = escrow_calls()
+            .into_iter()
+            .filter(|call| matches!(call, EscrowCall::Release { .. }))
+            .count();
+        assert_eq!(releases, 1, "close_commitment already released; expire must not release again");
+    });
+}
+
+// --- 28. Escrow: A Disputed Commitment Is Left To The Dispute Flow ---
+
+#[test]
+fn expire_commitment_disputed_commitment_does_not_touch_escrow() {
+    new_test_ext().execute_with(|| {
+        let (p, c) = setup_valid_pair();
+        let root = test_vector_hash(1);
+        let block = System::block_number();
+
+        assert_ok!(VectorDb::register_commitment(
+            RuntimeOrigin::signed(1),
+            p,
+            c,
+            root,
+            10u64,
+            metadata(),
+            10u64,
+            100u64,
+        ));
+        let cid = derive_commitment_id(p, c, root, block);
+        assert_ok!(VectorDb::acknowledge_commitment(RuntimeOrigin::signed(2), cid, c));
+        assert_ok!(VectorDb::raise_dispute(
+            RuntimeOrigin::signed(2),
+            cid,
+            c,
+            0u64,
+            [0xEEu8; 32],
+            10u64,
+        ));
+
+        System::set_block_number(999);
+        assert_noop!(
+            VectorDb::expire_commitment(RuntimeOrigin::signed(1), cid),
+            Error::<Runtime>::AlreadyFinalized
+        );
+
+        assert_eq!(escrow_calls().len(), 1, "only the Lock call may exist; dispute flow settles it");
     });
 }
