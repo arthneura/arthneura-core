@@ -911,6 +911,14 @@ pub mod pallet {
         /// Reclaims storage for an expired commitment past its lifespan threshold.
         ///
         /// Permissionless. Only Pending and Active commitments are eligible.
+        ///
+        /// An `Active` commitment has its price locked in escrow. If the
+        /// consumer let it lapse without calling `close_commitment` or
+        /// `raise_dispute`, silence is treated as acceptance and the escrow
+        /// is released to the provider. Without this the funds would stay
+        /// `Locked` forever, because nothing can reach them once the
+        /// commitment record is purged.
+        ///
         /// Terminal states and open disputes are explicitly rejected.
         #[pallet::call_index(6)]
         #[pallet::weight(T::WeightInfo::expire_commitment())]
@@ -939,7 +947,12 @@ pub mod pallet {
                 Error::<T>::NotYetExpired
             );
 
-            // 3. Purge record from storage and decrement active count
+            // 3. Settle escrow for an Active commitment (see doc comment above).
+            if commitment.status == CommitmentStatus::Active {
+                T::EscrowHandler::release(commitment_id)?;
+            }
+
+            // 4. Purge record from storage and decrement active count
             VectorCommitments::<T>::remove(commitment_id);
             ActiveCommitmentCount::<T>::mutate(|n| *n = n.saturating_sub(1));
 
@@ -981,6 +994,6 @@ impl WeightInfo for () {
         Weight::from_parts(250_006_000, 0)
     }
     fn expire_commitment() -> Weight {
-        Weight::from_parts(175_004_000, 0)
+        Weight::from_parts(250_006_000, 0)
     }
 }
