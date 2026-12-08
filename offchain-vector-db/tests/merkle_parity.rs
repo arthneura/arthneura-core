@@ -10,6 +10,7 @@
 //! crate (no `lib.rs`); standard `tests/*.rs` files cannot `use` a module
 //! from a bin target, so `merkle.rs` is pulled in directly by path.
 
+#[allow(dead_code)]
 #[path = "../src/merkle.rs"]
 mod merkle;
 
