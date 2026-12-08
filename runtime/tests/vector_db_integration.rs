@@ -10,6 +10,9 @@ use solochain_template_runtime::{AccountId, Runtime, RuntimeEvent, RuntimeOrigin
 use sp_keyring::Sr25519Keyring;
 use sp_runtime::BuildStorage;
 
+/// Price (in base units) attached to every test commitment.
+const PRICE: solochain_template_runtime::Balance = 100;
+
 // --- Shared Test Harness ---
 
 /// Builds `TestExternalities` for the concrete `Runtime`, initialized at block 1.
@@ -97,6 +100,7 @@ mod happy_path {
                 10,
                 test_metadata(),
                 100,
+                PRICE,
             ));
 
             let emitted = System::events().into_iter().any(|record| {
@@ -138,6 +142,7 @@ mod input_validation {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::SelfTrade
             );
@@ -158,6 +163,7 @@ mod input_validation {
                     0,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::TotalChunksMustBePositive
             );
@@ -178,6 +184,7 @@ mod input_validation {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::InvalidMerkleRoot
             );
@@ -213,6 +220,7 @@ mod provider_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ProviderNotEligible
             );
@@ -234,6 +242,7 @@ mod provider_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::NotProvider
             );
@@ -266,6 +275,7 @@ mod provider_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ProviderNotEligible
             );
@@ -298,6 +308,7 @@ mod provider_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ProviderNotEligible
             );
@@ -330,6 +341,7 @@ mod provider_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ProviderNotEligible
             );
@@ -363,6 +375,7 @@ mod consumer_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ConsumerNotEligible
             );
@@ -395,6 +408,7 @@ mod consumer_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ConsumerNotEligible
             );
@@ -427,6 +441,7 @@ mod consumer_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ConsumerNotEligible
             );
@@ -459,6 +474,7 @@ mod consumer_eligibility {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ConsumerNotEligible
             );
@@ -486,6 +502,7 @@ mod expiry_bounds {
                     10,
                     test_metadata(),
                     0,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ExpiryMustBePositive
             );
@@ -508,6 +525,7 @@ mod expiry_bounds {
                     10,
                     test_metadata(),
                     max_lifetime + 1,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::ExpiryTooFar
             );
@@ -529,6 +547,7 @@ mod expiry_bounds {
                 10,
                 test_metadata(),
                 max_lifetime,
+                PRICE,
             ));
         });
     }
@@ -553,6 +572,7 @@ mod idempotency {
                 10,
                 test_metadata(),
                 100,
+                PRICE,
             ));
 
             assert_err!(
@@ -564,6 +584,7 @@ mod idempotency {
                     10,
                     test_metadata(),
                     100,
+                    PRICE,
                 ),
                 VectorDbError::<Runtime>::CommitmentAlreadyExists
             );
