@@ -26,10 +26,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
 
-      - name: Install Rust stable
+      - name: Install Rust (version from rust-toolchain.toml)
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
           components: rust-src, clippy, rustfmt
 
