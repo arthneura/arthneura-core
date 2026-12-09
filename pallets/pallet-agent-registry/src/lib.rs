@@ -27,7 +27,7 @@ mod tests;
 pub mod pallet {
     use crate::WeightInfo;
     use frame_support::{pallet_prelude::*, sp_runtime::Saturating};
-    use frame_support::traits::{Currency, ReservableCurrency};
+    use frame_support::traits::{Currency, NamedReservableCurrency};
     use frame_system::pallet_prelude::*;
     use ml_dsa::{KeyInit, MlDsa65, Signature, Verifier, VerifyingKey};
  
@@ -47,6 +47,10 @@ pub mod pallet {
  
     /// Registration challenge replay window. ~6 min at 6s/block.
     pub const REPLAY_WINDOW: u32 = 64;
+
+    /// Name of the reserve the registration deposit is kept under, so it never
+    /// mixes with other pallets' reserves (e.g. escrow) on the same account.
+    pub const REGISTRY_RESERVE_ID: [u8; 8] = *b"arth/reg";
  
     // -- Types ----------------------------------------------------------------
  
@@ -170,7 +174,7 @@ pub mod pallet {
         type StarCooldown: Get<BlockNumberFor<Self>>;
         /// Currency used for the anti-spam registration deposit.
         /// Reserved in `register_agent`; unreserved in `deregister_agent`.
-        type Currency: ReservableCurrency<Self::AccountId>;
+        type Currency: NamedReservableCurrency<Self::AccountId, ReserveIdentifier = [u8; 8]>;
         /// Per-agent sybil-resistance deposit. Production: 100 ART.
         #[pallet::constant]
         type RegistrationDeposit: Get<BalanceOf<Self>>;
@@ -396,7 +400,7 @@ pub mod pallet {
             // -- 6. Reserve the anti-spam registration deposit -----------------
             // Last fallible step by design — earlier reservation mutates Balances
             // on side-effect-free paths, breaking assert_noop! guarantees.
-            T::Currency::reserve(&controller, T::RegistrationDeposit::get())
+            T::Currency::reserve_named(&REGISTRY_RESERVE_ID, &controller, T::RegistrationDeposit::get())
                 .map_err(|_| Error::<T>::InsufficientBalanceForDeposit)?;
  
             let profile = AgentProfile::<T> {
@@ -619,7 +623,7 @@ pub mod pallet {
             );
  
             // -- 5. Unreserve registration deposit — returned in full ---------
-            T::Currency::unreserve(&controller, T::RegistrationDeposit::get());
+            T::Currency::unreserve_named(&REGISTRY_RESERVE_ID, &controller, T::RegistrationDeposit::get());
  
             // -- 6. Prune did from reverse-index — sibling DIDs unaffected ----
             ControllerAgents::<T>::try_mutate(&controller, |dids| {
@@ -708,7 +712,7 @@ pub mod pallet {
 
             let slash_amount = T::DepositSlashPerStrike::get();
             let (_imbalance, actually_slashed) =
-                T::Currency::slash_reserved(&profile.controller, slash_amount);
+                T::Currency::slash_reserved_named(&REGISTRY_RESERVE_ID, &profile.controller, slash_amount);
             let removed = slash_amount.saturating_sub(actually_slashed);
 
             Self::deposit_event(Event::DepositSlashed {
