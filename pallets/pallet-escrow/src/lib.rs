@@ -38,8 +38,9 @@ mod tests;
 pub mod pallet {
     use frame_support::{
         pallet_prelude::*,
-        traits::{Currency, ReservableCurrency},
+        traits::{Currency, NamedReservableCurrency},
     };
+    use frame_support::sp_runtime::traits::Zero;
     use frame_system::pallet_prelude::*;
 
     // -- Types ------------------------------------------------------------
@@ -49,6 +50,11 @@ pub mod pallet {
     /// pallet minting its own -- there is exactly one escrow per deal,
     /// so no separate ID-generation scheme is needed.
     pub type EscrowId = [u8; 32];
+
+    /// Name of the reserve this pallet keeps its funds under, so they never
+    /// mix with other pallets' reserves (e.g. the registry deposit) on the
+    /// same account.
+    pub const ESCROW_RESERVE_ID: [u8; 8] = *b"arth/esc";
 
     /// Balance type for `Config::Currency`.
     pub type BalanceOf<T> =
@@ -111,7 +117,7 @@ pub mod pallet {
         /// `ReservableCurrency` for `reserve`/`unreserve`/
         /// `repatriate_reserved` -- the same reserve-based pattern
         /// `pallet-agent-registry` uses for its registration deposit.
-        type Currency: ReservableCurrency<Self::AccountId>;
+        type Currency: NamedReservableCurrency<Self::AccountId, ReserveIdentifier = [u8; 8]>;
     }
 
     // -- Pallet ---------------------------------------------------------------
@@ -174,6 +180,10 @@ pub mod pallet {
         EscrowNotLocked,
         /// `payer`'s free balance is below `amount` at lock time.
         InsufficientBalanceForEscrow,
+        /// The payer's escrow reserve holds less than this record says it
+        /// should. The move is refused instead of paying out a short amount
+        /// while the record claims the full one.
+        EscrowShortfall,
     }
 
     // -- Internal, non-extrinsic entry points ---------------------------------
@@ -196,7 +206,7 @@ pub mod pallet {
                 Error::<T>::EscrowAlreadyExists
             );
 
-            T::Currency::reserve(&payer, amount)
+            T::Currency::reserve_named(&ESCROW_RESERVE_ID, &payer, amount)
                 .map_err(|_| Error::<T>::InsufficientBalanceForEscrow)?;
 
             let current_block = <frame_system::Pallet<T>>::block_number();
@@ -231,12 +241,16 @@ pub mod pallet {
                 Error::<T>::EscrowNotLocked
             );
 
-            T::Currency::repatriate_reserved(
+            let unmoved = T::Currency::repatriate_reserved_named(
+                &ESCROW_RESERVE_ID,
                 &record.payer,
                 &record.payee,
                 record.amount,
                 frame_support::traits::BalanceStatus::Free,
             )?;
+            // A partial move means the payer's escrow reserve holds less than
+            // this record says. Fail loudly instead of paying short.
+            ensure!(unmoved.is_zero(), Error::<T>::EscrowShortfall);
 
             record.status = EscrowStatus::Released;
             let (payer, payee, amount) =
@@ -263,7 +277,9 @@ pub mod pallet {
                 Error::<T>::EscrowNotLocked
             );
 
-            T::Currency::unreserve(&record.payer, record.amount);
+            let unrefunded =
+                T::Currency::unreserve_named(&ESCROW_RESERVE_ID, &record.payer, record.amount);
+            ensure!(unrefunded.is_zero(), Error::<T>::EscrowShortfall);
 
             record.status = EscrowStatus::Refunded;
             let (payer, amount) = (record.payer.clone(), record.amount);

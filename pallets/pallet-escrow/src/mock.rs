@@ -27,6 +27,8 @@ impl frame_system::Config for Runtime {
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Runtime {
     type AccountStore = System;
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = frame_support::traits::ConstU32<4>;
 }
 
 impl pallet_escrow::Config for Runtime {
