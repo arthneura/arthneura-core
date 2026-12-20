@@ -1,5 +1,6 @@
 [package]
 name = "offchain-agent-registry"
+default-run = "offchain-agent-registry"
 version = "0.1.0"
 authors.workspace = true
 edition.workspace = true
