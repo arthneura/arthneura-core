@@ -18,3 +18,4 @@ mod expire_commitment;
 mod finalize_dispute;
 mod raise_dispute;
 mod register_commitment;
+mod sealed;

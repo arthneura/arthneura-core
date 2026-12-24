@@ -71,3 +71,27 @@ jobs:
         run: |
           cargo test -p offchain-vector-db --lib --test merkle_parity
           cargo test -p offchain-agent-registry --lib
+
+  wasm:
+    name: Runtime WASM build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+
+      - name: Build the runtime with WASM
+        run: |
+          rm .cargo/config.toml
+          env -u SKIP_WASM_BUILD cargo build --release --locked -p solochain-template-runtime
+          ls -l target/release/wbuild/solochain-template-runtime/*.compact.compressed.wasm

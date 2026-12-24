@@ -259,3 +259,53 @@ fn pending_expiry_locks_nothing() {
         assert_eq!(escrow_status(&deal), None, "no escrow was ever created");
     });
 }
+
+/// A second, sealed deal between the same agents. Bob locks it.
+fn locked_sealed_deal() -> Deal {
+    let other = register_deal(10);
+    assert_ok!(VectorDb::register_sealed(
+        RuntimeOrigin::signed(alice()),
+        test_did(1),
+        other.consumer_did,
+        test_merkle_root(2),
+        test_merkle_root(3),
+        sp_io::hashing::blake2_256(&[7u8; 32]),
+        3,
+        test_metadata(),
+        100,
+        PRICE,
+    ));
+    let id = pallet_vector_db::pallet::SealedTerms::<Runtime>::iter_keys()
+        .next()
+        .expect("the sealed deal should be stored");
+    let deal = Deal { id, consumer_did: other.consumer_did, root: test_merkle_root(2) };
+    acknowledge(&deal);
+    assert_eq!(reserved(&bob()), PRICE);
+    deal
+}
+
+#[test]
+fn sealed_without_key_refunds_the_consumer() {
+    funded_ext().execute_with(|| {
+        let deal = locked_sealed_deal();
+        System::set_block_number(1 + pallet_vector_db::pallet::REVEAL_WINDOW);
+        assert_ok!(VectorDb::settle_sealed(RuntimeOrigin::signed(charlie()), deal.id));
+        assert_eq!(reserved(&bob()), 0);
+        assert_eq!(free(&bob()), START);
+        assert_eq!(free(&alice()), START);
+        assert_eq!(escrow_status(&deal), Some(EscrowStatus::Refunded));
+    });
+}
+
+#[test]
+fn sealed_accept_pays_the_provider() {
+    funded_ext().execute_with(|| {
+        let deal = locked_sealed_deal();
+        assert_ok!(VectorDb::reveal_key(RuntimeOrigin::signed(alice()), deal.id, [7u8; 32]));
+        assert_ok!(VectorDb::settle_sealed(RuntimeOrigin::signed(bob()), deal.id));
+        assert_eq!(reserved(&bob()), 0);
+        assert_eq!(free(&bob()), START - PRICE);
+        assert_eq!(free(&alice()), START + PRICE);
+        assert_eq!(escrow_status(&deal), Some(EscrowStatus::Released));
+    });
+}

@@ -141,6 +141,10 @@ pub mod pallet {
     pub const MAX_METADATA_LEN: u32 = 256;
     pub const MAX_CHUNK_LEN: u32 = 1024;
     pub const MAX_PROOF_DEPTH: u32 = 32;
+    /// Blocks the seller has to reveal the key after the buyer locks.
+    pub const REVEAL_WINDOW: u32 = 600;
+    /// Blocks the buyer has to prove fraud after the key is revealed.
+    pub const CHECK_WINDOW: u32 = 14_400;
 
     // -- Core Type Aliases ----------------------------------------------------
 
@@ -172,6 +176,7 @@ pub mod pallet {
         Disputed,
         DisputeResolved,
         Expired,
+        Revealed,
     }
 
     // -- Vector Commitment Structure ------------------------------------------
@@ -354,6 +359,21 @@ pub mod pallet {
     pub type DisputeRecords<T: Config> =
         StorageMap<_, Blake2_128Concat, CommitmentId, DisputeRecord<T>, OptionQuery>;
 
+    #[derive(Clone, PartialEq, Eq, Encode, Decode, TypeInfo, MaxEncodedLen, RuntimeDebug)]
+    #[scale_info(skip_type_params(T))]
+    pub struct SealedRecord<T: Config> {
+        pub plain_root: MerkleRoot,
+        pub key_hash: [u8; 32],
+        pub key: Option<[u8; 32]>,
+        pub check_deadline: Option<BlockNumberFor<T>>,
+    }
+
+    /// Present only for pay-on-key-reveal commitments. Their `merkle_root`
+    /// is the root of the encrypted chunks.
+    #[pallet::storage]
+    pub type SealedTerms<T: Config> =
+        StorageMap<_, Blake2_128Concat, CommitmentId, SealedRecord<T>, OptionQuery>;
+
     /// If set, used instead of `T::DisputeWindow`.
     /// None = testnet/default constant (14_400 on the live runtime).
     #[pallet::storage]
@@ -423,6 +443,24 @@ pub mod pallet {
         CommitmentExpired {
             commitment_id: CommitmentId,
         },
+        SealedRegistered {
+            commitment_id: CommitmentId,
+            plain_root: MerkleRoot,
+            key_hash: [u8; 32],
+        },
+        KeyRevealed {
+            commitment_id: CommitmentId,
+            key: [u8; 32],
+            check_deadline: BlockNumberFor<T>,
+        },
+        FraudProven {
+            commitment_id: CommitmentId,
+            chunk_index: ChunkIndex,
+        },
+        SealedSettled {
+            commitment_id: CommitmentId,
+            paid_seller: bool,
+        },
     }
 
     // -- Errors ---------------------------------------------------------------
@@ -452,6 +490,13 @@ pub mod pallet {
         TotalChunksMustBePositive,
         InvalidMerkleRoot,
         ChunkIndexOutOfBounds,
+        NotSealed,
+        UseSealedCalls,
+        WrongKey,
+        RevealWindowClosed,
+        CheckWindowClosed,
+        NotYetDue,
+        NoFraud,
     }
 
     // -- Dispatchables (Extrinsics) -------------------------------------------
@@ -622,6 +667,10 @@ pub mod pallet {
             chunk_count: u64,
         ) -> DispatchResult {
             let caller = ensure_signed(origin)?;
+            ensure!(
+                !SealedTerms::<T>::contains_key(commitment_id),
+                Error::<T>::UseSealedCalls
+            );
             let mut commitment =
                 VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
 
@@ -692,6 +741,10 @@ pub mod pallet {
             _chunk_count: u64,
         ) -> DispatchResult {
             let caller = ensure_signed(origin)?;
+            ensure!(
+                !SealedTerms::<T>::contains_key(commitment_id),
+                Error::<T>::UseSealedCalls
+            );
             let mut commitment =
                 VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
 
@@ -949,6 +1002,14 @@ pub mod pallet {
                 Error::<T>::NotYetExpired
             );
 
+            if SealedTerms::<T>::contains_key(commitment_id) {
+                ensure!(
+                    commitment.status == CommitmentStatus::Pending,
+                    Error::<T>::UseSealedCalls
+                );
+                SealedTerms::<T>::remove(commitment_id);
+            }
+
             // 3. Settle escrow for an Active commitment (see doc comment above).
             if commitment.status == CommitmentStatus::Active {
                 T::EscrowHandler::release(commitment_id)?;
@@ -959,6 +1020,214 @@ pub mod pallet {
             ActiveCommitmentCount::<T>::mutate(|n| *n = n.saturating_sub(1));
 
             Self::deposit_event(Event::CommitmentExpired { commitment_id });
+            Ok(())
+        }
+
+        /// Like `register_commitment`, but `enc_root` covers encrypted chunks.
+        #[pallet::call_index(7)]
+        #[pallet::weight(T::WeightInfo::register_commitment())]
+        pub fn register_sealed(
+            origin: OriginFor<T>,
+            provider_did: Did,
+            consumer_did: Did,
+            enc_root: MerkleRoot,
+            plain_root: MerkleRoot,
+            key_hash: [u8; 32],
+            total_chunks: u64,
+            metadata: BoundedVec<u8, ConstU32<MAX_METADATA_LEN>>,
+            expires_in_blocks: BlockNumberFor<T>,
+            price: BalanceOf<T>,
+        ) -> DispatchResult {
+            ensure!(plain_root != [0u8; 32], Error::<T>::InvalidMerkleRoot);
+            Self::register_commitment(
+                origin,
+                provider_did,
+                consumer_did,
+                enc_root,
+                total_chunks,
+                metadata,
+                expires_in_blocks,
+                price,
+            )?;
+            let mut preimage = b"ArthNeura-Vector-v1".to_vec();
+            preimage.extend_from_slice(&provider_did);
+            preimage.extend_from_slice(&consumer_did);
+            preimage.extend_from_slice(&enc_root);
+            preimage.extend_from_slice(&<frame_system::Pallet<T>>::block_number().encode());
+            let commitment_id = sp_io::hashing::blake2_256(&preimage);
+            ensure!(
+                VectorCommitments::<T>::contains_key(commitment_id),
+                Error::<T>::CommitmentNotFound
+            );
+            SealedTerms::<T>::insert(
+                commitment_id,
+                SealedRecord::<T> {
+                    plain_root,
+                    key_hash,
+                    key: None,
+                    check_deadline: None,
+                },
+            );
+            Self::deposit_event(Event::SealedRegistered {
+                commitment_id,
+                plain_root,
+                key_hash,
+            });
+            Ok(())
+        }
+
+        /// Seller publishes the key after the buyer has locked the price.
+        #[pallet::call_index(8)]
+        #[pallet::weight(T::WeightInfo::close_commitment())]
+        pub fn reveal_key(
+            origin: OriginFor<T>,
+            commitment_id: CommitmentId,
+            key: [u8; 32],
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            let mut commitment =
+                VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
+            let mut sealed =
+                SealedTerms::<T>::get(commitment_id).ok_or(Error::<T>::NotSealed)?;
+            ensure!(
+                commitment.status == CommitmentStatus::Active,
+                Error::<T>::NotActive
+            );
+            ensure!(
+                T::AgentRegistry::controller_of(&commitment.provider) == Some(caller),
+                Error::<T>::NotProvider
+            );
+            let now = <frame_system::Pallet<T>>::block_number();
+            let locked_at = commitment.acknowledged_at.ok_or(Error::<T>::NotActive)?;
+            ensure!(
+                now < locked_at.saturating_add(REVEAL_WINDOW.into()),
+                Error::<T>::RevealWindowClosed
+            );
+            ensure!(
+                sp_io::hashing::blake2_256(&key) == sealed.key_hash,
+                Error::<T>::WrongKey
+            );
+            let check_deadline = now.saturating_add(CHECK_WINDOW.into());
+            sealed.key = Some(key);
+            sealed.check_deadline = Some(check_deadline);
+            commitment.status = CommitmentStatus::Revealed;
+            SealedTerms::<T>::insert(commitment_id, sealed);
+            VectorCommitments::<T>::insert(commitment_id, commitment);
+            Self::deposit_event(Event::KeyRevealed {
+                commitment_id,
+                key,
+                check_deadline,
+            });
+            Ok(())
+        }
+
+        /// Buyer shows one chunk that does not open to what was promised.
+        #[pallet::call_index(9)]
+        #[pallet::weight(T::WeightInfo::counter_dispute())]
+        pub fn prove_fraud(
+            origin: OriginFor<T>,
+            commitment_id: CommitmentId,
+            chunk_index: ChunkIndex,
+            enc_chunk: BoundedVec<u8, ConstU32<MAX_CHUNK_LEN>>,
+            enc_proof: BoundedVec<[u8; 32], ConstU32<MAX_PROOF_DEPTH>>,
+            plain_leaf: [u8; 32],
+            plain_proof: BoundedVec<[u8; 32], ConstU32<MAX_PROOF_DEPTH>>,
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            let mut commitment =
+                VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
+            let sealed = SealedTerms::<T>::get(commitment_id).ok_or(Error::<T>::NotSealed)?;
+            ensure!(
+                commitment.status == CommitmentStatus::Revealed,
+                Error::<T>::NotActive
+            );
+            ensure!(
+                T::AgentRegistry::controller_of(&commitment.consumer) == Some(caller),
+                Error::<T>::NotConsumer
+            );
+            let deadline = sealed.check_deadline.ok_or(Error::<T>::NotActive)?;
+            ensure!(
+                <frame_system::Pallet<T>>::block_number() <= deadline,
+                Error::<T>::CheckWindowClosed
+            );
+            let key = sealed.key.ok_or(Error::<T>::NotActive)?;
+            let fraud = crate::seal::is_fraud(
+                &key,
+                commitment.merkle_root,
+                sealed.plain_root,
+                commitment.total_chunks,
+                chunk_index,
+                &enc_chunk,
+                enc_proof.into_inner(),
+                plain_leaf,
+                plain_proof.into_inner(),
+            )
+            .map_err(|_| Error::<T>::InvalidMerkleProof)?;
+            ensure!(fraud, Error::<T>::NoFraud);
+
+            let provider = commitment.provider;
+            commitment.status = CommitmentStatus::DisputeResolved;
+            VectorCommitments::<T>::insert(commitment_id, commitment);
+            ActiveCommitmentCount::<T>::mutate(|n| *n = n.saturating_sub(1));
+            T::EscrowHandler::refund(commitment_id)?;
+            T::ReputationHandler::penalize_provider(&provider);
+            Self::deposit_event(Event::FraudProven {
+                commitment_id,
+                chunk_index,
+            });
+            Ok(())
+        }
+
+        /// Ends a sealed deal. No key in time: buyer refunded. Key revealed:
+        /// the buyer may pay at once, anyone may after the check window.
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::expire_commitment())]
+        pub fn settle_sealed(
+            origin: OriginFor<T>,
+            commitment_id: CommitmentId,
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            let mut commitment =
+                VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
+            let sealed = SealedTerms::<T>::get(commitment_id).ok_or(Error::<T>::NotSealed)?;
+            let now = <frame_system::Pallet<T>>::block_number();
+            let provider = commitment.provider;
+
+            let paid_seller = match commitment.status {
+                CommitmentStatus::Active => {
+                    let locked_at = commitment.acknowledged_at.ok_or(Error::<T>::NotActive)?;
+                    ensure!(
+                        now >= locked_at.saturating_add(REVEAL_WINDOW.into()),
+                        Error::<T>::NotYetDue
+                    );
+                    false
+                }
+                CommitmentStatus::Revealed => {
+                    let buyer = T::AgentRegistry::controller_of(&commitment.consumer);
+                    let deadline = sealed.check_deadline.ok_or(Error::<T>::NotActive)?;
+                    ensure!(buyer == Some(caller) || now > deadline, Error::<T>::NotYetDue);
+                    true
+                }
+                _ => return Err(Error::<T>::AlreadyFinalized.into()),
+            };
+
+            commitment.status = if paid_seller {
+                CommitmentStatus::Settled
+            } else {
+                CommitmentStatus::Expired
+            };
+            VectorCommitments::<T>::insert(commitment_id, commitment);
+            ActiveCommitmentCount::<T>::mutate(|n| *n = n.saturating_sub(1));
+            if paid_seller {
+                T::EscrowHandler::release(commitment_id)?;
+            } else {
+                T::EscrowHandler::refund(commitment_id)?;
+                T::ReputationHandler::penalize_provider(&provider);
+            }
+            Self::deposit_event(Event::SealedSettled {
+                commitment_id,
+                paid_seller,
+            });
             Ok(())
         }
     }
