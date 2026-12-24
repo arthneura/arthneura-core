@@ -9,6 +9,8 @@
 use frame_support::weights::Weight;
 pub use pallet::*;
 
+pub mod seal;
+
 #[cfg(test)]
 mod mock;
 
