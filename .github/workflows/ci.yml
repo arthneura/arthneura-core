@@ -92,6 +92,6 @@ jobs:
 
       - name: Build the runtime with WASM
         run: |
-          rm .cargo/config.toml
+          sed -i '/^SKIP_WASM_BUILD/d;/^linker/d' .cargo/config.toml
           env -u SKIP_WASM_BUILD cargo build --release --locked -p solochain-template-runtime
           ls -l target/release/wbuild/solochain-template-runtime/*.compact.compressed.wasm
