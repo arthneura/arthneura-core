@@ -40,6 +40,9 @@ fn signer_from_env() -> subxt_signer::sr25519::Keypair {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws = std::env::var("CHAIN_WS").unwrap_or_else(|_| "ws://127.0.0.1:9944".into());
     let action = std::env::var("ACTION").unwrap_or_else(|_| "register".into());
+    if action == "prepare" {
+        return sealed_cli::prepare_action();
+    }
     let client = OnlineClient::<PolkadotConfig>::from_insecure_url(&ws).await?;
 
     if sealed_cli::ACTIONS.contains(&action.as_str()) {

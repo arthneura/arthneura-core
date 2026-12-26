@@ -2,14 +2,14 @@
 
 use codec::Decode;
 use offchain_vector_db::merkle::{build_merkle_tree, Blake2bHasher};
-use offchain_vector_db::seal::{find_fraud, seal, xor_stream};
+use offchain_vector_db::prepare::{join, load, mark_used, prepare};
+use offchain_vector_db::seal::{find_fraud, xor_stream};
 use offchain_vector_db::sealed_calls::{
     fraud_proof, prove_fraud, register_sealed, reveal_key, settle_sealed,
 };
-use offchain_vector_db::{acknowledge_commitment, ChunkStore, FsChunkStore, MAX_CHUNK_LEN};
+use offchain_vector_db::{acknowledge_commitment, ChunkStore, FsChunkStore};
 use rs_merkle::MerkleTree;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Read;
 use std::path::PathBuf;
 use subxt::dynamic::Value;
 use subxt::{OnlineClient, PolkadotConfig};
@@ -25,24 +25,31 @@ fn store_dir() -> PathBuf {
         .into()
 }
 
-fn key_path(key_hash: &[u8; 32]) -> Res<PathBuf> {
-    let home = PathBuf::from(std::env::var("HOME")?);
-    Ok(home
-        .join(".arthneura/seal-keys")
-        .join(hex::encode(key_hash)))
+fn key_dir() -> Res<PathBuf> {
+    Ok(PathBuf::from(std::env::var("HOME")?).join(".arthneura/seal-keys"))
 }
 
-/// Saved before registering, so a registered deal never lacks its key.
-fn save_key(key: &[u8; 32]) -> Res<()> {
-    let path = key_path(&sp_core::blake2_256(key))?;
-    std::fs::create_dir_all(path.parent().ok_or("bad key path")?)?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(hex::encode(key).as_bytes())?;
-    f.sync_all()?;
+fn key_path(key_hash: &[u8; 32]) -> Res<PathBuf> {
+    Ok(key_dir()?.join(hex::encode(key_hash)))
+}
+
+/// New random key, encrypted chunks and leaves on disk. Nothing goes on chain.
+fn prepare_new() -> Res<Id> {
+    let data = std::fs::read(std::env::var("PAYLOAD_FILE")?)?;
+    let schema = std::env::var("SCHEMA").unwrap_or_else(|_| "bytes.v1".into());
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    let (key_hash, _) = prepare(&store_dir(), &key_dir()?, &key, schema.trim(), &data)?;
+    Ok(key_hash)
+}
+
+pub fn prepare_action() -> Result<(), Box<dyn std::error::Error>> {
+    let key_hash = prepare_new()?;
+    let (sale, _) = load(&store_dir(), &key_dir()?, key_hash)?;
+    println!("ENC_ROOT={}", hex::encode(sale.enc_root));
+    println!("PLAIN_ROOT={}", hex::encode(sale.plain_root));
+    println!("TOTAL_CHUNKS={}", sale.enc_chunks.len());
+    println!("KEY_HASH={}", hex::encode(key_hash));
     Ok(())
 }
 
@@ -62,11 +69,12 @@ struct Deal {
     plain_root: [u8; 32],
     key_hash: [u8; 32],
     key: Option<[u8; 32]>,
+    schema: String,
 }
 
 async fn read_deal(client: &OnlineClient<PolkadotConfig>, id: Id) -> Res<Deal> {
     let c = fetch(client, "VectorCommitments", id).await?;
-    let (_, _, _, enc_root, total, _, _, _, _, _, price) = <(
+    let (_, _, _, enc_root, total, metadata, _, _, _, _, price) = <(
         Id,
         Id,
         Id,
@@ -88,6 +96,7 @@ async fn read_deal(client: &OnlineClient<PolkadotConfig>, id: Id) -> Res<Deal> {
         plain_root,
         key_hash,
         key,
+        schema: String::from_utf8_lossy(&metadata).into_owned(),
     })
 }
 
@@ -123,21 +132,31 @@ pub async fn run(
     if action == "register_sealed" {
         let provider = crate::hex32("PROVIDER_DID")?;
         let consumer = crate::hex32("CONSUMER_DID")?;
-        let data = std::fs::read(std::env::var("PAYLOAD_FILE")?)?;
-        let chunks: Vec<Vec<u8>> = data.chunks(MAX_CHUNK_LEN).map(|c| c.to_vec()).collect();
-        let mut key = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-        let mut sale = seal(&key, &chunks).ok_or("payload file is empty")?;
+        let price = std::env::var("PRICE")?.parse()?;
+        let expires = match std::env::var("EXPIRES_IN_BLOCKS") {
+            Ok(v) => v.parse()?,
+            Err(_) => 1000,
+        };
+        let key_hash = match std::env::var("PREPARED") {
+            Ok(v) => Id::try_from(hex::decode(v.trim())?.as_slice())?,
+            Err(_) => prepare_new()?,
+        };
+        let (mut sale, schema) = load(&store_dir(), &key_dir()?, key_hash)?;
+        if std::env::var("SCHEMA").is_ok_and(|v| v.trim() != schema) {
+            return Err(format!("SCHEMA differs from the prepared schema {schema}").into());
+        }
+        mark_used(&key_dir()?, key_hash)?;
+        let store = FsChunkStore::new(store_dir());
         if let Ok(i) = std::env::var("TEST_CHEAT_CHUNK") {
             let i: usize = i.parse()?;
+            let text = std::fs::read_to_string(key_path(&key_hash)?)?;
+            let key = Id::try_from(hex::decode(text.trim())?.as_slice())?;
             let bad = sale.enc_chunks.get_mut(i).ok_or("no such chunk")?;
             *bad = xor_stream(&key, i as u64, b"junk");
             sale.enc_root = build_merkle_tree(&sale.enc_chunks).0;
+            store.persist(key_hash, &sale.enc_chunks)?;
             eprintln!("WARNING: test mode, chunk {i} is junk");
         }
-        save_key(&key)?;
-        let price = std::env::var("PRICE")?.parse()?;
-        let schema = std::env::var("SCHEMA").unwrap_or_else(|_| "bytes.v1".into());
         let id = register_sealed(
             client,
             signer,
@@ -145,15 +164,11 @@ pub async fn run(
             consumer,
             &sale,
             schema.into_bytes(),
-            1000,
+            expires,
             price,
         )
         .await?;
-        FsChunkStore::new(store_dir()).persist(id, &sale.enc_chunks)?;
-        std::fs::write(
-            store_dir().join(hex::encode(id)).join("leaves.bin"),
-            sale.plain_leaves.concat(),
-        )?;
+        store.rekey(key_hash, id)?;
         println!("COMMITMENT_ID={}", hex::encode(id));
         return Ok(());
     }
@@ -188,11 +203,12 @@ pub async fn run(
                     println!("CHECK=FRAUD chunk={i} refunded");
                 }
                 None => {
-                    let plain: Vec<u8> = chunks
+                    let opened: Vec<Vec<u8>> = chunks
                         .iter()
                         .enumerate()
-                        .flat_map(|(i, c)| xor_stream(&key, i as u64, c))
+                        .map(|(i, c)| xor_stream(&key, i as u64, c))
                         .collect();
+                    let plain = join(&deal.schema, &opened);
                     std::fs::write(std::env::var("OUT")?, plain)?;
                     println!("CHECK=OK");
                 }
@@ -210,6 +226,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use offchain_vector_db::seal::seal;
 
     #[test]
     fn files_must_match_both_roots() {

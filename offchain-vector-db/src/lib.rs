@@ -4,6 +4,7 @@
 //! top of this library; integration tests also depend on it directly.
 
 pub mod merkle;
+pub mod prepare;
 pub mod seal;
 pub mod sealed_calls;
 
