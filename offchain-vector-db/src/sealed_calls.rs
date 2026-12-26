@@ -2,8 +2,10 @@
 //! in `pallet_vector_db`.
 
 use crate::merkle::{build_merkle_tree, generate_inclusion_proof, Blake2bHasher};
+use crate::reveal_gate::{check_reveal, RevealState};
 use crate::seal::SealedSale;
 use crate::{CommitmentId, Did, MAX_CHUNK_LEN, PALLET_NAME};
+use codec::Decode;
 use rs_merkle::MerkleTree;
 use subxt::dynamic::Value;
 use subxt::tx::Signer;
@@ -67,6 +69,7 @@ pub async fn reveal_key(
     commitment_id: CommitmentId,
     key: [u8; 32],
 ) -> Result<(), Error> {
+    ensure_can_reveal(client, signer.account_id().0, commitment_id, key).await?;
     let args = vec![Value::from_bytes(commitment_id), Value::from_bytes(key)];
     submit(client, signer, "reveal_key", args, "KeyRevealed").await?;
     Ok(())
@@ -131,4 +134,45 @@ pub async fn settle_sealed(
         .get(32)
         .map(|b| *b == 1)
         .ok_or_else(|| Error::Other("bad SealedSettled event".into()))
+}
+
+/// Reads one finalized block and refuses unless the pallet would accept.
+async fn ensure_can_reveal(
+    client: &OnlineClient<PolkadotConfig>,
+    signer: [u8; 32],
+    id: CommitmentId,
+    key: [u8; 32],
+) -> Result<(), Error> {
+    let block = client.blocks().at_latest().await?;
+    let storage = client.storage().at(block.hash());
+    let read = |pallet: &'static str, map: &'static str, k: [u8; 32]| {
+        let storage = storage.clone();
+        async move {
+            let addr = subxt::dynamic::storage(pallet, map, vec![Value::from_bytes(k)]);
+            let value = storage.fetch(&addr).await?;
+            value
+                .map(|v| v.encoded().to_vec())
+                .ok_or_else(|| Error::Other(format!("Cannot reveal: {map} not found on chain")))
+        }
+    };
+    let bad = |_| Error::Other("Cannot reveal: unreadable chain record".into());
+
+    let c = read(PALLET_NAME, "VectorCommitments", id).await?;
+    type Id = [u8; 32];
+    let (_, provider, _, _, _, _, status, _, _, locked_at) =
+        <(Id, Id, Id, Id, u64, Vec<u8>, u8, u32, u32, Option<u32>)>::decode(&mut &c[..])
+            .map_err(bad)?;
+    let s = read(PALLET_NAME, "SealedTerms", id).await?;
+    let (_, key_hash) = <(Id, Id)>::decode(&mut &s[..]).map_err(bad)?;
+    let agent = read("AgentRegistry", "AgentProfiles", provider).await?;
+    let (_, controller) = <(Id, Id)>::decode(&mut &agent[..]).map_err(bad)?;
+
+    let state = RevealState {
+        status,
+        locked_at,
+        controller,
+        key_hash,
+    };
+    check_reveal(&state, signer, sp_core::blake2_256(&key), block.number())
+        .map_err(|e| Error::Other(e.into()))
 }

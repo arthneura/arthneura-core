@@ -5,6 +5,7 @@
 
 pub mod merkle;
 pub mod prepare;
+pub mod reveal_gate;
 pub mod seal;
 pub mod sealed_calls;
 
