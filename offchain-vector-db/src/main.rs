@@ -1,6 +1,8 @@
 //! Thin binary. ACTION=register|acknowledge|close.
 //! Keys stay here. Market never submits.
 
+mod sealed_cli;
+
 use offchain_vector_db::{
     acknowledge_commitment, close_commitment, counter_dispute, finalize_dispute, raise_dispute,
     register_commitment, FsChunkStore,
@@ -39,6 +41,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws = std::env::var("CHAIN_WS").unwrap_or_else(|_| "ws://127.0.0.1:9944".into());
     let action = std::env::var("ACTION").unwrap_or_else(|_| "register".into());
     let client = OnlineClient::<PolkadotConfig>::from_insecure_url(&ws).await?;
+
+    if sealed_cli::ACTIONS.contains(&action.as_str()) {
+        return sealed_cli::run(&client, &signer_from_env(), &action).await;
+    }
 
     if action == "balance" {
         let who = std::env::var("SIGNER").unwrap_or_else(|_| "alice".into());
