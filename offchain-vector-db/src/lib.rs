@@ -4,6 +4,7 @@
 //! top of this library; integration tests also depend on it directly.
 
 pub mod merkle;
+pub mod seal;
 
 use merkle::{build_merkle_tree, generate_inclusion_proof, Blake2bHasher};
 use rs_merkle::Hasher;
