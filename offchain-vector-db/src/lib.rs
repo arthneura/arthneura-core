@@ -5,6 +5,7 @@
 
 pub mod merkle;
 pub mod seal;
+pub mod sealed_calls;
 
 use merkle::{build_merkle_tree, generate_inclusion_proof, Blake2bHasher};
 use rs_merkle::Hasher;
