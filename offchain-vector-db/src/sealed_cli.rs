@@ -132,7 +132,7 @@ pub async fn run(
     if action == "register_sealed" {
         let provider = crate::hex32("PROVIDER_DID")?;
         let consumer = crate::hex32("CONSUMER_DID")?;
-        let price = std::env::var("PRICE")?.parse()?;
+        let price: u128 = std::env::var("PRICE")?.parse()?;
         let expires = match std::env::var("EXPIRES_IN_BLOCKS") {
             Ok(v) => v.parse()?,
             Err(_) => 1000,
@@ -145,7 +145,13 @@ pub async fn run(
         if std::env::var("SCHEMA").is_ok_and(|v| v.trim() != schema) {
             return Err(format!("SCHEMA differs from the prepared schema {schema}").into());
         }
-        mark_used(&key_dir()?, key_hash)?;
+        let deal = format!(
+            "{} {} {} {price}",
+            hex::encode(sale.enc_root),
+            hex::encode(provider),
+            hex::encode(consumer)
+        );
+        mark_used(&key_dir()?, key_hash, &deal)?;
         let store = FsChunkStore::new(store_dir());
         if let Ok(i) = std::env::var("TEST_CHEAT_CHUNK") {
             let i: usize = i.parse()?;
