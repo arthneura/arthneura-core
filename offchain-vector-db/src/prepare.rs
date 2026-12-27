@@ -135,8 +135,27 @@ pub fn load(store: &Path, keys: &Path, key_hash: Id) -> Res<(SealedSale, String)
     Ok((sale, m[3].to_string()))
 }
 
-/// A key may be registered only once: after a reveal it is public.
-pub fn mark_used(keys: &Path, key_hash: Id) -> Res<()> {
-    let path = keys.join(format!("{}.used", hex::encode(key_hash)));
-    create_new(&path, b"").map_err(|e| format!("key already used, or cannot mark it: {e}").into())
+/// A key belongs to one deal: after a reveal it is public. `deal` names the
+/// root, seller, buyer and price. The same deal may be tried again after a
+/// failed submit; any other deal is refused.
+pub fn mark_used(keys: &Path, key_hash: Id, deal: &str) -> Res<()> {
+    let name = hex::encode(key_hash);
+    let path = keys.join(format!("{name}.used"));
+    let tmp = keys.join(format!("{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    create_new(&tmp, deal.as_bytes())?;
+    // hard_link is atomic and never replaces an existing record.
+    let linked = fs::hard_link(&tmp, &path);
+    fs::remove_file(&tmp)?;
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::read_to_string(&path)? == deal {
+                Ok(())
+            } else {
+                Err("key already used for another deal".into())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }

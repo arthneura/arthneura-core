@@ -51,8 +51,12 @@ fn prepared_sale_reloads_once_and_detects_changes() {
     assert_eq!(schema, "csv.v1");
     // The same key cannot be prepared or registered twice.
     assert!(prepare(&store, &keys, &[5; 32], "csv.v1", CSV).is_err());
-    mark_used(&keys, hash).unwrap();
-    assert!(mark_used(&keys, hash).is_err());
+    mark_used(&keys, hash, "root seller buyer 10").unwrap();
+    // A retry of the same deal is allowed, anything else is not.
+    mark_used(&keys, hash, "root seller buyer 10").unwrap();
+    assert!(mark_used(&keys, hash, "root seller other 10").is_err());
+    assert!(mark_used(&keys, hash, "root seller buyer 9").is_err());
+    assert!(mark_used(&keys, hash, "other seller buyer 10").is_err());
 
     std::fs::write(store.join(hex::encode(hash)).join("1.bin"), b"changed").unwrap();
     assert!(load(&store, &keys, hash).is_err());
