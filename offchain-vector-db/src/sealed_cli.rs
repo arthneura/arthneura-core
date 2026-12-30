@@ -7,7 +7,7 @@ use offchain_vector_db::seal::{find_fraud, xor_stream};
 use offchain_vector_db::sealed_calls::{
     fraud_proof, prove_fraud, register_sealed, reveal_key, settle_sealed,
 };
-use offchain_vector_db::{acknowledge_commitment, ChunkStore, FsChunkStore};
+use offchain_vector_db::{acknowledge_commitment, ChunkStore, FsChunkStore, MAX_CHUNK_LEN};
 use rs_merkle::MerkleTree;
 use std::io::Read;
 use std::path::PathBuf;
@@ -107,6 +107,14 @@ fn matches_roots(chunks: &[Vec<u8>], leaves: &[Id], enc_root: Id, plain_root: Id
         && MerkleTree::<Blake2bHasher>::from_leaves(leaves).root() == Some(plain_root)
 }
 
+/// `prove_fraud` takes at most MAX_CHUNK_LEN bytes, so a larger chunk could
+/// never be proven wrong. The honest splitter never makes an empty one.
+fn first_bad_size(chunks: &[Vec<u8>]) -> Option<usize> {
+    chunks
+        .iter()
+        .position(|c| c.is_empty() || c.len() > MAX_CHUNK_LEN)
+}
+
 /// The downloaded files, only if they are what the chain committed to.
 fn load_checked(id: Id, deal: &Deal) -> Res<(Vec<Vec<u8>>, Vec<Id>)> {
     let store = FsChunkStore::new(store_dir());
@@ -183,7 +191,13 @@ pub async fn run(
     match action {
         "lock" => {
             let deal = read_deal(client, id).await?;
-            load_checked(id, &deal)?;
+            let (chunks, _) = load_checked(id, &deal)?;
+            if let Some(i) = first_bad_size(&chunks) {
+                return Err(format!(
+                    "chunk {i} is empty or over {MAX_CHUNK_LEN} bytes: do not pay"
+                )
+                .into());
+            }
             let max: u128 = std::env::var("PRICE")?.parse()?;
             if deal.price > max {
                 return Err(format!("price {} is above {max}", deal.price).into());
@@ -232,7 +246,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use offchain_vector_db::seal::seal;
+    use offchain_vector_db::seal::{find_fraud, seal, xor_stream};
+    use offchain_vector_db::sealed_calls::fraud_proof;
 
     #[test]
     fn files_must_match_both_roots() {
@@ -247,5 +262,27 @@ mod tests {
             sale.plain_root
         ));
         assert!(!matches_roots(&enc, &leaves, sale.enc_root, [0; 32]));
+    }
+
+    /// Why the size check is needed: these files match both roots and hold
+    /// fraud, and no proof can be built for it.
+    #[test]
+    fn oversized_chunk_cannot_be_proven_so_it_is_refused() {
+        let key = [7; 32];
+        let mut sale = seal(&key, &[vec![1u8; 10], vec![2u8; 10]]).unwrap();
+        sale.enc_chunks[1] = xor_stream(&key, 1, &vec![9u8; MAX_CHUNK_LEN + 1]);
+        sale.enc_root = build_merkle_tree(&sale.enc_chunks).0;
+        let (enc, leaves) = (sale.enc_chunks, sale.plain_leaves);
+        assert!(matches_roots(&enc, &leaves, sale.enc_root, sale.plain_root));
+        assert_eq!(find_fraud(&key, &enc, &leaves), Some(1));
+        assert!(fraud_proof(&enc, &leaves, 1).is_none());
+        assert_eq!(first_bad_size(&enc), Some(1));
+    }
+
+    #[test]
+    fn chunk_size_limits() {
+        assert_eq!(first_bad_size(&[vec![0; 1], vec![0; MAX_CHUNK_LEN]]), None);
+        assert_eq!(first_bad_size(&[vec![0; 1], Vec::new()]), Some(1));
+        assert_eq!(first_bad_size(&[vec![0; MAX_CHUNK_LEN + 1]]), Some(0));
     }
 }
