@@ -61,3 +61,15 @@ fn prepared_sale_reloads_once_and_detects_changes() {
     std::fs::write(store.join(hex::encode(hash)).join("1.bin"), b"changed").unwrap();
     assert!(load(&store, &keys, hash).is_err());
 }
+
+#[test]
+fn a_bad_csv_row_is_refused_and_nothing_is_written() {
+    let dir = std::env::temp_dir().join(format!("prepare-bad-{}", std::process::id()));
+    let (store, keys) = (dir.join("store"), dir.join("keys"));
+    let bad = b"company,domain,email\nacme,https://acme.example,not-an-email\n";
+    let Err(err) = prepare(&store, &keys, &[9; 32], "csv.v1", bad) else {
+        panic!("a bad row was accepted");
+    };
+    assert_eq!(err.to_string(), "csv.v1 row 1 is not valid: Domain");
+    assert!(!store.exists() && !keys.exists());
+}

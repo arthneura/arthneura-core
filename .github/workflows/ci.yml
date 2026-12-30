@@ -65,7 +65,7 @@ jobs:
           components: rust-src, clippy, rustfmt
 
       - name: Pallet unit tests
-        run: cargo test -p pallet-agent-registry -p pallet-vector-db -p pallet-escrow
+        run: cargo test -p pallet-agent-registry -p pallet-vector-db -p pallet-escrow -p csv-rules
 
       - name: Offchain tests that do not need a live node
         run: |
