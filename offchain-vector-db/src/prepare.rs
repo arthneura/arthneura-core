@@ -68,7 +68,12 @@ pub fn prepare(
     schema: &str,
     data: &[u8],
 ) -> Res<(Id, SealedSale)> {
-    let sale = seal(key, &split(schema, data)?).ok_or("payload is empty")?;
+    let chunks = split(schema, data)?;
+    // A sale that breaks the schema is refused before a key or a file exists.
+    if schema == "csv.v1" {
+        csv_rules::check_sale(&chunks)?;
+    }
+    let sale = seal(key, &chunks).ok_or("payload is empty")?;
     fs::create_dir_all(keys)?;
     create_new(
         &keys.join(hex::encode(sale.key_hash)),

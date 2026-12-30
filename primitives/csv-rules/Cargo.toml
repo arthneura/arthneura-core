@@ -1,0 +1,11 @@
+[package]
+name = "csv-rules"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"

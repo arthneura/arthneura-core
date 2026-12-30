@@ -8,6 +8,7 @@ edition = "2021"
 [workspace]
 members = [
     "node",
+    "primitives/csv-rules",
     "pallets/template",
     "pallets/pallet-agent-registry",
     "pallets/pallet-vector-db",
