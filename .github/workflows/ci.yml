@@ -69,7 +69,9 @@ jobs:
 
       - name: Offchain tests that do not need a live node
         run: |
-          cargo test -p offchain-vector-db --lib --test merkle_parity
+          cargo test -p offchain-vector-db --lib --bins \
+            --test fraud_proof --test merkle_parity --test prepare \
+            --test reveal_gate --test seal_parity
           cargo test -p offchain-agent-registry --lib
 
   wasm:
