@@ -3,9 +3,9 @@
 use codec::Decode;
 use offchain_vector_db::merkle::{build_merkle_tree, Blake2bHasher};
 use offchain_vector_db::prepare::{join, load, mark_used, prepare};
-use offchain_vector_db::seal::{find_fraud, xor_stream};
+use offchain_vector_db::seal::{find_fraud, plain_leaf, xor_stream};
 use offchain_vector_db::sealed_calls::{
-    fraud_proof, prove_fraud, register_sealed, reveal_key, settle_sealed,
+    fraud_proof, prove_fraud, prove_schema_violation, register_sealed, reveal_key, settle_sealed,
 };
 use offchain_vector_db::{acknowledge_commitment, ChunkStore, FsChunkStore, MAX_CHUNK_LEN};
 use rs_merkle::MerkleTree;
@@ -115,6 +115,37 @@ fn first_bad_size(chunks: &[Vec<u8>]) -> Option<usize> {
         .position(|c| c.is_empty() || c.len() > MAX_CHUNK_LEN)
 }
 
+/// Why lock must refuse a csv.v1 deal before money moves. `None` = ok.
+/// Encrypted chunks keep plain length under XOR, so size/count rules apply here.
+fn csv_lock_refuse(schema: &str, chunks: &[Vec<u8>]) -> Option<String> {
+    if schema.trim() == "csv.v1" && schema != "csv.v1" {
+        return Some(format!(
+            "metadata {:?} is not exactly csv.v1: do not pay",
+            schema
+        ));
+    }
+    if schema != "csv.v1" {
+        return None;
+    }
+    if chunks.len() < 2 {
+        return Some("csv.v1 needs a header and at least one row: do not pay".into());
+    }
+    if chunks.len() > csv_rules::MAX_CHUNKS {
+        return Some(format!(
+            "csv.v1 allows at most {} lines: do not pay",
+            csv_rules::MAX_CHUNKS
+        ));
+    }
+    let joined: usize = chunks.iter().map(|c| c.len() + 1).sum();
+    if joined > csv_rules::MAX_FILE_BYTES {
+        return Some(format!(
+            "csv.v1 allows at most {} bytes: do not pay",
+            csv_rules::MAX_FILE_BYTES
+        ));
+    }
+    None
+}
+
 /// The downloaded files, only if they are what the chain committed to.
 fn load_checked(id: Id, deal: &Deal) -> Res<(Vec<Vec<u8>>, Vec<Id>)> {
     let store = FsChunkStore::new(store_dir());
@@ -171,6 +202,33 @@ pub async fn run(
             store.persist(key_hash, &sale.enc_chunks)?;
             eprintln!("WARNING: test mode, chunk {i} is junk");
         }
+        // Bad CSV row that still opens to its plain leaf (schema proof path).
+        if let Ok(i) = std::env::var("TEST_CHEAT_ROW") {
+            let i: usize = i.parse()?;
+            let text = std::fs::read_to_string(key_path(&key_hash)?)?;
+            let key = Id::try_from(hex::decode(text.trim())?.as_slice())?;
+            let bad_plain = b"acme,https://evil.example,not-an-email";
+            let enc = sale.enc_chunks.get_mut(i).ok_or("no such chunk")?;
+            *enc = xor_stream(&key, i as u64, bad_plain);
+            let leaf = sale.plain_leaves.get_mut(i).ok_or("no such leaf")?;
+            *leaf = plain_leaf(&key, i as u64, bad_plain);
+            sale.enc_root = build_merkle_tree(&sale.enc_chunks).0;
+            sale.plain_root = MerkleTree::<Blake2bHasher>::from_leaves(&sale.plain_leaves)
+                .root()
+                .ok_or("empty plain tree")?;
+            store.persist(key_hash, &sale.enc_chunks)?;
+            let leaves_path = store_dir().join(hex::encode(key_hash)).join("leaves.bin");
+            let mut flat = Vec::with_capacity(sale.plain_leaves.len() * 32);
+            for l in &sale.plain_leaves {
+                flat.extend_from_slice(l);
+            }
+            // After rekey, leaves live under commitment id; write under key_hash too for now.
+            if let Some(parent) = leaves_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&leaves_path, &flat);
+            eprintln!("WARNING: test mode, row {i} breaks csv.v1 on purpose");
+        }
         let id = register_sealed(
             client,
             signer,
@@ -197,6 +255,9 @@ pub async fn run(
                     "chunk {i} is empty or over {MAX_CHUNK_LEN} bytes: do not pay"
                 )
                 .into());
+            }
+            if let Some(why) = csv_lock_refuse(&deal.schema, &chunks) {
+                return Err(why.into());
             }
             let max: u128 = std::env::var("PRICE")?.parse()?;
             if deal.price > max {
@@ -228,6 +289,25 @@ pub async fn run(
                         .enumerate()
                         .map(|(i, c)| xor_stream(&key, i as u64, c))
                         .collect();
+                    if deal.schema == "csv.v1" {
+                        for (i, row) in opened.iter().enumerate() {
+                            if csv_rules::check_chunk(i as u64, row).is_err() {
+                                let proof = fraud_proof(&chunks, &leaves, i as u64)
+                                    .ok_or("cannot build schema proof")?;
+                                prove_schema_violation(
+                                    client,
+                                    signer,
+                                    id,
+                                    i as u64,
+                                    proof.enc_chunk,
+                                    proof.enc_proof,
+                                )
+                                .await?;
+                                println!("CHECK=SCHEMA chunk={i} refunded");
+                                return Ok(());
+                            }
+                        }
+                    }
                     let plain = join(&deal.schema, &opened);
                     std::fs::write(std::env::var("OUT")?, plain)?;
                     println!("CHECK=OK");
@@ -284,5 +364,29 @@ mod tests {
         assert_eq!(first_bad_size(&[vec![0; 1], vec![0; MAX_CHUNK_LEN]]), None);
         assert_eq!(first_bad_size(&[vec![0; 1], Vec::new()]), Some(1));
         assert_eq!(first_bad_size(&[vec![0; MAX_CHUNK_LEN + 1]]), Some(0));
+    }
+
+    #[test]
+    fn lock_refuses_spaced_csv_metadata() {
+        let chunks = vec![vec![1u8; 3], vec![2u8; 3]];
+        let why = csv_lock_refuse(" csv.v1", &chunks).expect("must refuse");
+        assert!(why.contains("exactly csv.v1"), "{why}");
+    }
+
+    #[test]
+    fn lock_refuses_single_csv_chunk() {
+        let why = csv_lock_refuse("csv.v1", &[vec![1u8; 3]]).expect("must refuse");
+        assert!(why.contains("header and at least one row"), "{why}");
+    }
+
+    #[test]
+    fn lock_accepts_two_small_csv_chunks() {
+        let chunks = vec![vec![1u8; 3], vec![2u8; 3]];
+        assert_eq!(csv_lock_refuse("csv.v1", &chunks), None);
+    }
+
+    #[test]
+    fn lock_ignores_non_csv_schema() {
+        assert_eq!(csv_lock_refuse("bytes.v1", &[vec![1u8; 3]]), None);
     }
 }

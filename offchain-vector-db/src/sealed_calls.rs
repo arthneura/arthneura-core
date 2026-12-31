@@ -122,6 +122,32 @@ pub async fn prove_fraud(
     Ok(())
 }
 
+/// Buyer proves one encrypted chunk opens to a row that breaks csv.v1.
+pub async fn prove_schema_violation(
+    client: &OnlineClient<PolkadotConfig>,
+    signer: &(impl Signer<PolkadotConfig> + Send + Sync),
+    commitment_id: CommitmentId,
+    index: u64,
+    enc_chunk: Vec<u8>,
+    enc_proof: Vec<[u8; 32]>,
+) -> Result<(), Error> {
+    let args = vec![
+        Value::from_bytes(commitment_id),
+        Value::u128(index as u128),
+        Value::from_bytes(enc_chunk),
+        hashes(enc_proof),
+    ];
+    submit(
+        client,
+        signer,
+        "prove_schema_violation",
+        args,
+        "SchemaViolationProven",
+    )
+    .await?;
+    Ok(())
+}
+
 /// Returns `paid_seller`.
 pub async fn settle_sealed(
     client: &OnlineClient<PolkadotConfig>,
