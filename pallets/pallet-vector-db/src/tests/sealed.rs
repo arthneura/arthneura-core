@@ -182,3 +182,138 @@ fn late_or_foreign_fraud_proof_is_refused() {
         assert!(!refunded(&d));
     });
 }
+
+/// A locked and revealed deal whose committed rows are `rows`, under `schema`.
+fn revealed_rows(rows: &[&[u8]], schema: &[u8]) -> Deal {
+    register_test_agent(test_did(1), SELLER, true);
+    register_test_agent(test_did(2), BUYER, true);
+    let mut enc = Vec::new();
+    let mut leaves = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        leaves.push(plain_leaf(&KEY, i as u64, row));
+        enc.push(xor_stream(&KEY, i as u64, row));
+    }
+    let hashes: Vec<[u8; 32]> = enc.iter().map(|c| blake2_256(c)).collect();
+    assert_ok!(VectorDb::register_sealed(
+        RuntimeOrigin::signed(SELLER),
+        test_did(1),
+        test_did(2),
+        tree(&hashes).root().unwrap(),
+        tree(&leaves).root().unwrap(),
+        blake2_256(&KEY),
+        rows.len() as u64,
+        schema.to_vec().try_into().unwrap(),
+        100,
+        1000,
+    ));
+    let id = VectorCommitments::<Runtime>::iter_keys().next().unwrap();
+    assert_ok!(VectorDb::acknowledge_commitment(
+        RuntimeOrigin::signed(BUYER),
+        id,
+        test_did(2)
+    ));
+    let d = Deal { id, enc, leaves };
+    reveal(&d);
+    d
+}
+
+/// Shows chunk `real` of the sale while claiming it is at `claimed`.
+fn challenge_as(
+    who: u64,
+    d: &Deal,
+    real: usize,
+    claimed: u64,
+) -> frame_support::dispatch::DispatchResult {
+    let hashes: Vec<[u8; 32]> = d.enc.iter().map(|c| blake2_256(c)).collect();
+    VectorDb::prove_schema_violation(
+        RuntimeOrigin::signed(who),
+        d.id,
+        claimed,
+        d.enc[real].clone().try_into().unwrap(),
+        tree(&hashes)
+            .proof(&[real])
+            .proof_hashes()
+            .to_vec()
+            .try_into()
+            .unwrap(),
+    )
+}
+
+fn challenge(d: &Deal, i: usize) -> frame_support::dispatch::DispatchResult {
+    challenge_as(BUYER, d, i, i as u64)
+}
+
+const HEAD: &[u8] = b"company,domain,email";
+const GOOD: &[u8] = b"acme,acme.example,a@acme.example";
+const BAD: &[u8] = b"acme,https://acme.example,nope";
+
+#[test]
+fn a_bad_row_refunds_the_buyer_once() {
+    new_test_ext().execute_with(|| {
+        let d = revealed_rows(&[HEAD, GOOD, BAD], b"csv.v1");
+        assert_noop!(challenge(&d, 0), Error::<Runtime>::NoViolation);
+        assert_noop!(challenge(&d, 1), Error::<Runtime>::NoViolation);
+        assert_ok!(challenge(&d, 2));
+        assert!(refunded(&d) && !released(&d));
+        System::assert_has_event(
+            Event::SchemaViolationProven {
+                commitment_id: d.id,
+                chunk_index: 2,
+            }
+            .into(),
+        );
+        assert_noop!(challenge(&d, 2), Error::<Runtime>::NotActive);
+    });
+}
+
+#[test]
+fn a_bad_header_is_a_violation() {
+    new_test_ext().execute_with(|| {
+        let d = revealed_rows(&[b"name,site,mail", GOOD], b"csv.v1");
+        assert_ok!(challenge(&d, 0));
+        assert!(refunded(&d));
+    });
+}
+
+#[test]
+fn a_good_row_cannot_be_passed_off_as_the_header() {
+    new_test_ext().execute_with(|| {
+        let d = revealed_rows(&[HEAD, GOOD, GOOD], b"csv.v1");
+        for real in 0..3 {
+            for claimed in 0..4u64 {
+                if claimed == real as u64 {
+                    assert_noop!(challenge(&d, real), Error::<Runtime>::NoViolation);
+                } else {
+                    assert_noop!(
+                        challenge_as(BUYER, &d, real, claimed),
+                        Error::<Runtime>::InvalidMerkleProof
+                    );
+                }
+            }
+        }
+        assert!(!refunded(&d));
+    });
+}
+
+#[test]
+fn only_the_buyer_can_challenge_and_only_in_time() {
+    new_test_ext().execute_with(|| {
+        let d = revealed_rows(&[HEAD, BAD], b"csv.v1");
+        register_test_agent(test_did(2), STRANGER, true);
+        assert_noop!(challenge(&d, 1), Error::<Runtime>::NotConsumer);
+        register_test_agent(test_did(2), BUYER, true);
+        System::set_block_number(2 + CHECK_WINDOW as u64);
+        assert_noop!(challenge(&d, 1), Error::<Runtime>::CheckWindowClosed);
+        assert!(!refunded(&d));
+    });
+}
+
+#[test]
+fn another_schema_or_spelling_cannot_be_challenged() {
+    for schema in [&b"bytes.v1"[..], b" csv.v1", b"CSV.V1"] {
+        new_test_ext().execute_with(|| {
+            let d = revealed_rows(&[HEAD, BAD], schema);
+            assert_noop!(challenge(&d, 1), Error::<Runtime>::UnsupportedSchema);
+        });
+    }
+}

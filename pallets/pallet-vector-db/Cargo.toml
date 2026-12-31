@@ -21,6 +21,9 @@ sp-std = { workspace = true, default-features = false }
 # Production-grade Merkle Tree library
 rs_merkle = { version = "1.4", default-features = false }
 
+# The csv.v1 rules, shared with the client.
+csv-rules = { path = "../../primitives/csv-rules" }
+
 frame-benchmarking = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
