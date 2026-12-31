@@ -461,6 +461,10 @@ pub mod pallet {
             commitment_id: CommitmentId,
             paid_seller: bool,
         },
+        SchemaViolationProven {
+            commitment_id: CommitmentId,
+            chunk_index: ChunkIndex,
+        },
     }
 
     // -- Errors ---------------------------------------------------------------
@@ -497,6 +501,8 @@ pub mod pallet {
         CheckWindowClosed,
         NotYetDue,
         NoFraud,
+        UnsupportedSchema,
+        NoViolation,
     }
 
     // -- Dispatchables (Extrinsics) -------------------------------------------
@@ -1227,6 +1233,67 @@ pub mod pallet {
             Self::deposit_event(Event::SealedSettled {
                 commitment_id,
                 paid_seller,
+            });
+            Ok(())
+        }
+
+        /// Buyer shows one revealed chunk that breaks the csv.v1 rules the
+        /// deal was registered under.
+        #[pallet::call_index(11)]
+        #[pallet::weight(T::WeightInfo::counter_dispute())]
+        pub fn prove_schema_violation(
+            origin: OriginFor<T>,
+            commitment_id: CommitmentId,
+            chunk_index: ChunkIndex,
+            enc_chunk: BoundedVec<u8, ConstU32<MAX_CHUNK_LEN>>,
+            enc_proof: BoundedVec<[u8; 32], ConstU32<MAX_PROOF_DEPTH>>,
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            let mut commitment =
+                VectorCommitments::<T>::get(commitment_id).ok_or(Error::<T>::CommitmentNotFound)?;
+            let sealed = SealedTerms::<T>::get(commitment_id).ok_or(Error::<T>::NotSealed)?;
+            ensure!(
+                commitment.status == CommitmentStatus::Revealed,
+                Error::<T>::NotActive
+            );
+            ensure!(
+                T::AgentRegistry::controller_of(&commitment.consumer) == Some(caller),
+                Error::<T>::NotConsumer
+            );
+            let deadline = sealed.check_deadline.ok_or(Error::<T>::NotActive)?;
+            ensure!(
+                <frame_system::Pallet<T>>::block_number() <= deadline,
+                Error::<T>::CheckWindowClosed
+            );
+            // Exact bytes: the buyer must refuse to lock any other spelling.
+            ensure!(
+                commitment.metadata.as_slice() == b"csv.v1",
+                Error::<T>::UnsupportedSchema
+            );
+            let key = sealed.key.ok_or(Error::<T>::NotActive)?;
+            let plain = crate::seal::opened_chunk(
+                &key,
+                commitment.merkle_root,
+                commitment.total_chunks,
+                chunk_index,
+                &enc_chunk,
+                enc_proof.into_inner(),
+            )
+            .map_err(|_| Error::<T>::InvalidMerkleProof)?;
+            ensure!(
+                csv_rules::check_chunk(chunk_index, &plain).is_err(),
+                Error::<T>::NoViolation
+            );
+
+            let provider = commitment.provider;
+            commitment.status = CommitmentStatus::DisputeResolved;
+            VectorCommitments::<T>::insert(commitment_id, commitment);
+            ActiveCommitmentCount::<T>::mutate(|n| *n = n.saturating_sub(1));
+            T::EscrowHandler::refund(commitment_id)?;
+            T::ReputationHandler::penalize_provider(&provider);
+            Self::deposit_event(Event::SchemaViolationProven {
+                commitment_id,
+                chunk_index,
             });
             Ok(())
         }

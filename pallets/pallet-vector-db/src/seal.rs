@@ -72,6 +72,31 @@ pub fn is_fraud(
     Ok(plain_leaf(key, index, &xor_stream(key, index, enc_chunk)) != leaf)
 }
 
+/// The plain bytes of chunk `index`, only if `enc_chunk` is what the seller
+/// committed to at that position.
+pub fn opened_chunk(
+    key: &[u8; 32],
+    enc_root: [u8; 32],
+    total: u64,
+    index: u64,
+    enc_chunk: &[u8],
+    enc_proof: Vec<[u8; 32]>,
+) -> Result<Vec<u8>, BadProof> {
+    if index >= total {
+        return Err(BadProof);
+    }
+    let ok = MerkleProof::<Blake2bHasher>::new(enc_proof).verify(
+        enc_root,
+        &[index as usize],
+        &[blake2_256(enc_chunk)],
+        total as usize,
+    );
+    if !ok {
+        return Err(BadProof);
+    }
+    Ok(xor_stream(key, index, enc_chunk))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

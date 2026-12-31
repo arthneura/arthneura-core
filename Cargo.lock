@@ -6237,6 +6237,7 @@ dependencies = [
 name = "pallet-vector-db"
 version = "0.1.0"
 dependencies = [
+ "csv-rules",
  "frame-benchmarking",
  "frame-support",
  "frame-system",
